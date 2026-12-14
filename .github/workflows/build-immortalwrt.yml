@@ -1,0 +1,258 @@
+name: Build ImmortalWrt for RAISECOM MSG1500 X.00
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "فرع أو تاغ ImmortalWrt (مثال: openwrt-23.05 أو openwrt-24.10 أو master)"
+        required: false
+        default: "openwrt-23.05"
+        type: string
+      clean_build:
+        description: "تفعيل وضع التنظيف الكامل (حذف الكاش وبناء من الصفر)"
+        required: false
+        default: false
+        type: boolean
+      create_release:
+        description: "إنشاء GitHub Release تلقائياً (يتطلب صلاحية contents: write)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+env:
+  TARGET_PROFILE: raisecom_msg1500-x-00
+  TARGET_DIR: bin/targets/ramips/mt7621
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 240
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Free up disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc
+          sudo apt-get clean
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            ack antlr3 asciidoc autoconf automake autopoint binutils bison \
+            build-essential bzip2 ccache clang cmake cpio curl device-tree-compiler \
+            ecj fastjar flex gawk gettext git gperf haveged help2man intltool \
+            libc6-dev-i386 libelf-dev libglib2.0-dev libgmp3-dev libltdl-dev \
+            libmpc-dev libmpfr-dev libncurses5-dev libncursesw5-dev libpython3-dev \
+            libreadline-dev libssl-dev libtool lrzsz mkisofs msmtp nano ninja-build \
+            p7zip p7zip-full patch pkgconf python3 python3-pyelftools python3-setuptools \
+            qemu-utils rsync scons squashfs-tools subversion swig texinfo uglifyjs \
+            upx-ucl unzip vim wget xmlto xxd zlib1g-dev
+
+      - name: Clone ImmortalWrt source
+        run: |
+          git clone --depth 1 --branch "${{ inputs.tag || 'openwrt-23.05' }}" \
+            https://github.com/immortalwrt/immortalwrt.git immortalwrt
+          cd immortalwrt
+          echo "IMMORTALWRT_COMMIT=$(git rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Cache dl directory
+        if: ${{ !inputs.clean_build }}
+        uses: actions/cache@v4
+        with:
+          path: immortalwrt/dl
+          key: ${{ runner.os }}-immortalwrt-dl-${{ inputs.tag || 'openwrt-23.05' }}-${{ env.TARGET_PROFILE }}
+          restore-keys: |
+            ${{ runner.os }}-immortalwrt-dl-${{ inputs.tag || 'openwrt-23.05' }}-
+            ${{ runner.os }}-immortalwrt-dl-
+
+      - name: Clean build directory if requested
+        if: ${{ inputs.clean_build }}
+        run: |
+          cd immortalwrt
+          make dirclean || true
+
+      - name: Update and install feeds
+        run: |
+          cd immortalwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Generate .config and verify target
+        run: |
+          cd immortalwrt
+          cat << 'EOF' > .config
+          CONFIG_TARGET_ramips=y
+          CONFIG_TARGET_ramips_mt7621=y
+          CONFIG_TARGET_ramips_mt7621_DEVICE_raisecom_msg1500-x-00=y
+          CONFIG_PACKAGE_luci=y
+          CONFIG_PACKAGE_kmod-mt7615e=y
+          CONFIG_PACKAGE_kmod-mt7615-firmware=y
+          CONFIG_PACKAGE_iw=y
+          CONFIG_PACKAGE_iwinfo=y
+          CONFIG_PACKAGE_ethtool=y
+          CONFIG_PACKAGE_mtd-utils=y
+          CONFIG_PACKAGE_wireless-regdb=y
+          # تعطيل فرض توقيع regulatory.db في النواة إذا كان مفعلاً
+          # CONFIG_KERNEL_CFG80211_REQUIRE_SIGNED_REGDB is not set
+          # CONFIG_KERNEL_CFG80211_USE_KERNEL_REGDB_KEYS is not set
+          EOF
+
+          make defconfig
+
+          echo "=== التحقق من بقاء الجهاز والحزم الأساسية في .config ==="
+          grep -E "DEVICE_${{ env.TARGET_PROFILE }}|PACKAGE_luci=|PACKAGE_kmod-mt7615|PACKAGE_iw=|PACKAGE_iwinfo=|PACKAGE_ethtool=|PACKAGE_mtd-utils=|PACKAGE_wireless-regdb=|REGDB" .config
+
+          if ! grep -q "CONFIG_TARGET_ramips_mt7621_DEVICE_${{ env.TARGET_PROFILE }}=y" .config; then
+            echo "::error::فشل التحقق: الجهاز ${{ env.TARGET_PROFILE }} غير موجود في .config بعد make defconfig"
+            exit 1
+          fi
+
+      - name: Download packages in parallel
+        run: |
+          cd immortalwrt
+          make download -j$(nproc)
+          find dl -size -1024c -exec ls -l {} \;
+
+      - name: Prepare and patch wireless-regdb safely
+        run: |
+          cd immortalwrt
+          make package/firmware/wireless-regdb/prepare V=s
+
+          python3 - << 'EOF'
+          import glob
+          import re
+          import sys
+
+          db_files = glob.glob("build_dir/target-*/wireless-regdb-*/db.txt")
+          if not db_files:
+              print("::error::لم يتم العثور على db.txt داخل build_dir", file=sys.stderr)
+              sys.exit(1)
+
+          db_path = db_files[0]
+          print(f"Patching: {db_path}")
+
+          with open(db_path, "r", encoding="utf-8") as f:
+              content = f.read()
+
+          target_countries = ["00", "BO", "US"]
+          custom_5g_rule = "\t(4900 - 6000 @ 160), (30)"
+
+          lines = content.splitlines(keepends=True)
+          new_lines = []
+          in_target_block = False
+          current_country = None
+          injected_5g = False
+
+          for line in lines:
+              m = re.match(r"^country\s+([A-Z0-9]{2}):", line)
+              if m:
+                  if in_target_block and not injected_5g:
+                      new_lines.append(custom_5g_rule + "\n")
+                  current_country = m.group(1)
+                  in_target_block = current_country in target_countries
+                  injected_5g = False
+                  new_lines.append(line)
+                  continue
+
+              if in_target_block:
+                  # إذا انتهى البلوك بسطر فارغ أو تعليق عام
+                  if line.strip() == "":
+                      if not injected_5g:
+                          new_lines.append(custom_5g_rule + "\n")
+                          injected_5g = True
+                      in_target_block = False
+                      new_lines.append(line)
+                      continue
+
+                  # حذف قواعد 5GHz/6GHz القديمة (4900-6000) واستبدالها بقاعدة واحدة مفتوحة بدون DFS أو NO-IR
+                  freq_match = re.match(r"^\s*\((\d+)\s*-\s*(\d+)\s*@", line)
+                  if freq_match:
+                      start_freq = int(freq_match.group(1))
+                      end_freq = int(freq_match.group(2))
+                      if start_freq >= 4900 or end_freq >= 5000:
+                          if not injected_5g:
+                              new_lines.append(custom_5g_rule + "\n")
+                              injected_5g = True
+                          continue
+
+              new_lines.append(line)
+
+          if in_target_block and not injected_5g:
+              new_lines.append(custom_5g_rule + "\n")
+
+          updated_content = "".join(new_lines)
+          with open(db_path, "w", encoding="utf-8") as f:
+              f.write(updated_content)
+
+          print("=== سجل التحقق من db.txt بعد التعديل ===")
+          for c in target_countries:
+              block = re.search(rf"(^country\s+{c}:.*?)(?=^country\s+|\Z)", updated_content, re.M | re.S)
+              if block:
+                  print(block.group(1).strip())
+                  print("-" * 40)
+              else:
+                  print(f"::warning::لم يتم العثور على بلوك الدولة {c} في db.txt")
+          EOF
+
+          # التحقق من إعدادات التوقيع داخل الحزمة وبناء الحزمة قبل البناء الشامل
+          grep -rn "REQUIRE_SIGNED_REGDB\|REGDB" package/firmware/wireless-regdb/ package/kernel/mac80211/ || true
+          make package/firmware/wireless-regdb/compile V=s
+
+      - name: Build firmware
+        run: |
+          cd immortalwrt
+          make -j$(nproc) || make -j1 V=s
+
+      - name: Sanity Check output files
+        id: sanity
+        run: |
+          cd immortalwrt
+          ls -lah "${{ env.TARGET_DIR }}"
+          SYSUPGRADE_COUNT=$(find "${{ env.TARGET_DIR }}" -maxdepth 1 -type f -name "*${{ env.TARGET_PROFILE }}*sysupgrade.bin" | wc -l)
+          if [ "$SYSUPGRADE_COUNT" -eq 0 ]; then
+            echo "::error::لم يتم العثور على ملف sysupgrade.bin للجهاز ${{ env.TARGET_PROFILE }}"
+            exit 1
+          fi
+          if [ ! -f "${{ env.TARGET_DIR }}/sha256sums" ]; then
+            echo "::error::ملف sha256sums غير موجود"
+            exit 1
+          fi
+          echo "=== تم التحقق بنجاح من الملفات الناتجة ==="
+          find "${{ env.TARGET_DIR }}" -maxdepth 1 -type f -name "*${{ env.TARGET_PROFILE }}*" -print
+
+      - name: Stage artifacts
+        run: |
+          mkdir -p artifacts_out
+          cp immortalwrt/${{ env.TARGET_DIR }}/*${{ env.TARGET_PROFILE }}* artifacts_out/
+          cp immortalwrt/${{ env.TARGET_DIR }}/sha256sums artifacts_out/
+          cp immortalwrt/.config artifacts_out/config.buildinfo
+          ls -lah artifacts_out
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: immortalwrt-${{ env.TARGET_PROFILE }}-${{ inputs.tag || 'openwrt-23.05' }}-${{ env.IMMORTALWRT_COMMIT }}
+          path: artifacts_out/
+          retention-days: 30
+
+      - name: Create GitHub Release (Optional)
+        if: ${{ inputs.create_release }}
+        uses: softprops/action-gh-release@v2
+        continue-on-error: true
+        with:
+          tag_name: "${{ inputs.tag || 'openwrt-23.05' }}-${{ env.IMMORTALWRT_COMMIT }}"
+          name: "ImmortalWrt ${{ env.TARGET_PROFILE }} (${{ inputs.tag || 'openwrt-23.05' }})"
+          body: |
+            بناء مخصص لجهاز **RAISECOM MSG1500 X.00** (`ramips/mt7621`).
+            - Commit: `${{ env.IMMORTALWRT_COMMIT }}`
+            - يشمل: `luci`, `kmod-mt7615e`, `iw`, `iwinfo`, `ethtool`, `mtd-utils`
+            - نطاق `wireless-regdb` المعدّل: `4900-6000 MHz` للدول `00`, `BO`, `US`.
+          files: |
+            artifacts_out/*
