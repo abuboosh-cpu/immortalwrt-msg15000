@@ -162,7 +162,6 @@ jobs:
                   continue
 
               if in_target_block:
-                  # إذا انتهى البلوك بسطر فارغ أو تعليق عام
                   if line.strip() == "":
                       if not injected_5g:
                           new_lines.append(custom_5g_rule + "\n")
@@ -171,7 +170,6 @@ jobs:
                       new_lines.append(line)
                       continue
 
-                  # حذف قواعد 5GHz/6GHz القديمة (4900-6000) واستبدالها بقاعدة واحدة مفتوحة بدون DFS أو NO-IR
                   freq_match = re.match(r"^\s*\((\d+)\s*-\s*(\d+)\s*@", line)
                   if freq_match:
                       start_freq = int(freq_match.group(1))
@@ -201,9 +199,7 @@ jobs:
                   print(f"::warning::لم يتم العثور على بلوك الدولة {c} في db.txt")
           EOF
 
-          # التحقق من إعدادات التوقيع داخل الحزمة وبناء الحزمة قبل البناء الشامل
           grep -rn "REQUIRE_SIGNED_REGDB\|REGDB" package/firmware/wireless-regdb/ package/kernel/mac80211/ || true
-          make package/firmware/wireless-regdb/compile V=s
 
       - name: Build firmware
         run: |
